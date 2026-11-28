@@ -1,0 +1,6 @@
+# local scan data (personal network information)
+logs/
+known_ips.json
+
+# Python cache
+__pycache__/
