@@ -1,0 +1,5 @@
+{
+  "download_days": 30,
+  "scan_interval_seconds": 30,
+  "common_ports": [80, 443]
+}

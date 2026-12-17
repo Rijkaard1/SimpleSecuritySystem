@@ -1,5 +1,5 @@
 """Feature 5: Wi-Fi safety check based on the encryption of the current connection."""
-import subprocess
+from modules.checks import CheckError, run
 
 # authentication keyword -> (rating, advice)
 RATINGS = [
@@ -12,7 +12,9 @@ RATINGS = [
 
 
 def _interface_fields():
-    out = subprocess.run(["netsh", "wlan", "show", "interfaces"], capture_output=True, text=True, errors="replace").stdout
+    out = run(["netsh", "wlan", "show", "interfaces"])
+    if "no wireless interface" in out.lower():
+        return {"State": "disconnected"}
     fields = {}
     for line in out.splitlines():
         if ":" in line:
@@ -23,8 +25,10 @@ def _interface_fields():
 
 def report():
     f = _interface_fields()
-    if "SSID" not in f:
-        return {"Status": "Not connected to Wi-Fi"}
+    if not f.get("SSID"):
+        if f.get("State", "").lower() == "disconnected":
+            return {"Status": "Not connected to Wi-Fi"}
+        raise CheckError("Could not read Wi-Fi status")
     auth = f.get("Authentication", "unknown")
     cipher = f.get("Cipher", "unknown")
     rating, advice = "UNKNOWN", "Could not determine security type."
@@ -33,6 +37,8 @@ def report():
             rating, advice = value
             break
     notes = []
+    if cipher == "unknown" and rating in ("OK", "SAFE"):
+        rating, advice = "UNKNOWN", "Could not determine the Wi-Fi cipher."
     if "tkip" in cipher.lower():
         rating = "WEAK" if rating in ("SAFE", "OK") else rating
         notes.append("TKIP cipher is outdated; prefer AES (CCMP).")

@@ -1,10 +1,7 @@
 """Feature 1: current network info (Windows)."""
 import socket
-import subprocess
 
-
-def _run(cmd):
-    return subprocess.run(cmd, capture_output=True, text=True, errors="replace").stdout
+from modules.checks import run as _run
 
 
 def get_wifi_name():

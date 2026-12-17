@@ -10,8 +10,8 @@ def report():
         )
         with urllib.request.urlopen(req, timeout=8) as r:
             data = json.load(r)
-    except Exception as e:
-        return {"Error": f"Could not reach ipinfo.io ({e})"}
+    except (OSError, ValueError):
+        return {"Error": "Could not retrieve public IP details from ipinfo.io"}
     return {
         "Public IP": data.get("ip", "?"),
         "ISP / Org": data.get("org", "?"),

@@ -1,6 +1,8 @@
 # local scan data (personal network information)
 logs/
 known_ips.json
+known_ips.json.bak
+known_ips.json.*.tmp
 
 # Python cache
 __pycache__/

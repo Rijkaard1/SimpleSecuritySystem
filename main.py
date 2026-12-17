@@ -2,8 +2,10 @@
 import json
 import os
 
-from modules import network_info, ip_details, connections, wifi_safety, recent_apps, file_monitor, file_finder, ip_watch, startup_check, open_ports, risk_score, log_viewer, logger
+from modules import file_finder, ip_watch, logger, log_viewer, reports, risk_score
+from modules.checks import error_message
 from modules.colors import c, cprint, level_color, BOLD, GREEN, PURPLE
+from modules.settings import SETTINGS
 
 
 def version_label():
@@ -40,21 +42,7 @@ def show(title, data):
         cprint(f"  {k:<26}: {v}")
 
 
-def do_network():
-    data = network_info.report()
-    show("Current network", data)
-    return "network", data
-
-
-def do_ip():
-    data = ip_details.report()
-    show("Public IP details", data)
-    return "ip_details", data
-
-
-def do_connections():
-    summary, external = connections.report()
-    show("Active connections", summary)
+def show_connections(external):
     groups = {}
     for c in external:
         key = (c["Remote IP"], c["Port"], c["Process"])
@@ -62,27 +50,15 @@ def do_connections():
     cprint(f"\n  {'Remote IP':<40}{'Port':<8}{'Process':<28}Count")
     for (ip, port, proc), n in groups.items():
         cprint(f"  {ip:<40}{port:<8}{proc:<28}{n}")
-    return "connections", {"summary": summary, "internet": external}
 
 
-def do_wifi():
-    data = wifi_safety.report()
-    show("Wi-Fi safety check", data)
-    return "wifi_safety", data
-
-
-def do_apps():
-    summary, apps = recent_apps.report()
-    show("Recently opened apps", summary)
+def show_apps(apps):
     cprint(f"\n  {'Last run':<18}{'Runs':<7}App")
     for a in apps:
         cprint(f"  {a['Last run']:<18}{a['Total runs']:<7}{a['App']}")
-    return "recent_apps", {"summary": summary, "apps": apps}
 
 
-def do_files():
-    summary, results = file_monitor.report()
-    show("Downloaded files (last 30 days)", summary)
+def show_files(results):
     flagged = [r for r in results if r["Rating"] != "SAFE"]
     if flagged:
         cprint("\n  !! FILES NEEDING ATTENTION !!")
@@ -101,7 +77,6 @@ def do_files():
                     cprint(f"         {why}")
             cprint(f"         SHA256: {r['SHA256']}")
     cprint("\n  Note: this is a heuristic check, not an antivirus scan.")
-    return "file_monitor", {"summary": summary, "files": results}
 
 
 def do_find():
@@ -124,7 +99,7 @@ def do_find():
 
 def print_alerts(alerts):
     for a in alerts:
-        cprint(f"\n  [{a['Level']}] New connection: {a['IP']}")
+        cprint(f"\n  [{a['Level']}] Connection alert: {a['IP']}")
         cprint(f"      Ports   : {', '.join(a['Ports'])}")
         cprint(f"      Programs: {', '.join(a['Programs'])}")
         cprint(f"      Owner   : {a['Owner']}")
@@ -136,18 +111,18 @@ def ip_watch_once():
     alerts, baseline, total = ip_watch.scan()
     if baseline:
         cprint(f"\n  First run: saved {total} current IP addresses as your baseline.")
-        cprint("  From now on, new addresses will be reported.")
+        cprint("  New addresses, programs and ports will be reported.")
         return
-    cprint(f"\n=== Unknown IP alerts === ({total} known IPs)")
+    cprint(f"\n=== IP alerts === ({total} known IPs)")
     if alerts:
         print_alerts(alerts)
-        logger.save("ip_watch", alerts)
+        save_result("ip_watch", alerts)
         cprint("\n  A new IP is a reason to look, not proof of a problem.")
     else:
-        cprint("  No new IP addresses. All connections are to known addresses.")
+        cprint("  No new or changed connections to report.")
 
 
-def ip_watch_live(interval=30):
+def ip_watch_live(interval=SETTINGS["scan_interval_seconds"]):
     from datetime import datetime
     import time
 
@@ -160,14 +135,18 @@ def ip_watch_live(interval=30):
             if baseline:
                 cprint(f"  [{stamp}] Baseline saved ({total} IPs). Watching for new ones...")
             else:
-                fresh = [a for a in alerts if a["IP"] not in shown]
-                shown.update(a["IP"] for a in fresh)
+                fresh = []
+                for a in alerts:
+                    key = (a["IP"], a["Level"], tuple(a["Ports"]), tuple(a["Programs"]))
+                    if key not in shown:
+                        fresh.append(a)
+                        shown.add(key)
                 if fresh:
                     cprint(f"\n  [{stamp}] {len(fresh)} new alert(s):")
                     print_alerts(fresh)
-                    logger.save("ip_watch", fresh)
+                    save_result("ip_watch", fresh)
                 else:
-                    cprint(f"  [{stamp}] No new IPs ({total} known)")
+                    cprint(f"  [{stamp}] No new alerts ({total} IPs known)")
             time.sleep(interval)
     except KeyboardInterrupt:
         cprint("\n  Live mode stopped.")
@@ -175,9 +154,9 @@ def ip_watch_live(interval=30):
 
 def do_ip_watch():
     while True:
-        cprint("\n  -- Unknown IP alerts --")
+        cprint("\n  -- IP alerts --")
         cprint("  1) Scan once")
-        cprint("  2) Live mode (every 30 seconds)")
+        cprint(f"  2) Live mode (every {SETTINGS['scan_interval_seconds']} seconds)")
         cprint("  3) Trust a flagged IP")
         cprint("  0) Back")
         c = input("  Choose: ").strip()
@@ -192,7 +171,7 @@ def do_ip_watch():
                 continue
             cprint("  Flagged IPs: " + ", ".join(flagged))
             ip = input("  IP to trust: ").strip()
-            cprint("  Trusted." if ip_watch.trust(ip) else "  That IP is not in the known list.")
+            cprint("  Trusted." if ip_watch.trust(ip) else "  That IP is not flagged.")
         elif c == "0":
             break
         else:
@@ -217,44 +196,44 @@ def print_rated(items, label, detail_lines):
             cprint(f"  [SAFE] {label(r)}")
 
 
-def do_startup():
-    summary, items = startup_check.report()
-    show("Startup programs", summary)
+def show_startup(items):
     print_rated(items, lambda r: r["Name"], lambda r: [f"Source : {r['Source']}", f"Runs   : {r['Target']}"])
     cprint("\n  Note: this is a heuristic check, not an antivirus scan.")
-    return "startup_check", {"summary": summary, "entries": items}
 
 
-def do_ports():
-    summary, items = open_ports.report()
-    show("Open ports", summary)
+def show_ports(items):
     print_rated(
         items,
-        lambda r: f"{r['Process']}  ({r['Reach']})  port{'s' if len(r['Ports']) > 1 else ''} "
+        lambda r: f"{r['Process']}  ({r['Binding']})  port{'s' if len(r['Ports']) > 1 else ''} "
         + ", ".join(map(str, r["Ports"][:6]))
         + (f" +{len(r['Ports']) - 6} more" if len(r["Ports"]) > 6 else ""),
         lambda r: [f"Program: {r['Path']}"],
     )
     cprint("\n  Note: shows what your laptop is listening on; it does not scan from outside.")
-    return "open_ports", {"summary": summary, "ports": items}
 
 
 def show_risk(r):
     score, band = r["score"], r["band"]
     col = level_color(band)
-    filled = round(score / 5)
     cprint("\n=== Risk score ===")
-    cprint(f"  Score : {c(str(score), BOLD, col)} / 100   {c('[' + band + ']', BOLD, col)}")
-    cprint("  " + c("[" + "#" * filled + "-" * (20 - filled) + "]", col))
+    if score is None:
+        cprint("  [INCOMPLETE] Overall risk could not be determined.")
+        for area, problem in r["issues"].items():
+            cprint(f"    {area}: {problem}")
+    else:
+        filled = round(score / 5)
+        cprint(f"  Score : {c(str(score), BOLD, col)} / 100   {c('[' + band + ']', BOLD, col)}")
+        cprint("  " + c("[" + "#" * filled + "-" * (20 - filled) + "]", col))
     if r["breakdown"]:
-        cprint("\n  What raised it:")
+        cprint("\n  Findings:")
         for p in r["breakdown"]:
             cprint(f"    +{p['Points']:<3}{p['Area']}")
             if p["Advice"]:
                 cprint(f"        Tip: {p['Advice']}")
-    else:
+    elif score is not None:
         cprint("  Nothing raised the score. No risks found by these checks.")
-    cprint("\n  Scale: LOW 0-19, MODERATE 20-49, HIGH 50-100. A rough guide, not a guarantee of safety.")
+    if score is not None:
+        cprint("\n  Scale: LOW 0-19, MODERATE 20-49, HIGH 50-100. A rough guide, not a guarantee of safety.")
 
 
 def do_risk():
@@ -323,13 +302,56 @@ def do_logs():
 
 
 MENU = {
-    "1": do_network, "2": do_ip, "3": do_connections, "4": do_wifi, "5": do_apps, "6": do_files,
-    "9": do_startup, "10": do_ports,
+    "1": "network", "2": "ip_details", "3": "connections", "4": "wifi_safety", "5": "recent_apps",
+    "6": "file_monitor", "9": "startup_check", "10": "open_ports",
 }
+
+DETAILS = {
+    "connections": show_connections, "recent_apps": show_apps, "file_monitor": show_files,
+    "startup_check": show_startup, "open_ports": show_ports,
+}
+
+
+def run_check(feature):
+    data = reports.collect(feature)
+    title = log_viewer.NAMES[feature]
+    try:
+        show(title, data.get("summary", data))
+        if feature in DETAILS and "Error" not in data:
+            rows = reports.REPORTS[feature][1]
+            DETAILS[feature](data[rows])
+    except Exception as exc:
+        cprint(f"  Could not display {title}: {error_message(exc)}")
+    return data
+
+
+def save_result(feature, data):
+    try:
+        return logger.save(feature, data)
+    except Exception as exc:
+        cprint(f"  Could not save {log_viewer.NAMES[feature]}: {error_message(exc)}")
+        return None
+
+
+def run_all():
+    results = {}
+    saved = 0
+    for feature in MENU.values():
+        data = run_check(feature)
+        results[feature] = data
+        if save_result(feature, data):
+            saved += 1
+    risk = risk_score.from_results(results)
+    show_risk(risk)
+    path = save_result("risk_score", risk)
+    if path:
+        saved += 1
+    cprint(f"\nSaved {saved}/{len(results) + 1} log entries" + (f" to {path}" if path else ""))
 
 
 def main():
     show_banner()
+    actions = {"7": do_find, "8": do_ip_watch, "11": do_risk, "12": do_logs, "13": run_all}
     while True:
         cprint(f"\n--- Simple Security System{version_label()} ---")
         cprint("1) Current network info")
@@ -337,9 +359,9 @@ def main():
         cprint("3) Active connections / IPs seen")
         cprint("4) Wi-Fi safety check")
         cprint("5) Apps opened in last 24 hours")
-        cprint("6) Downloaded files check (last 30 days)")
+        cprint(f"6) Downloaded files check (last {SETTINGS['download_days']} days)")
         cprint("7) Find a file location (by name and type)")
-        cprint("8) Unknown IP alerts (new connections)")
+        cprint("8) IP alerts (new and changed connections)")
         cprint("9) Startup programs check")
         cprint("10) Open ports check")
         cprint("11) Risk score (overall)")
@@ -349,28 +371,15 @@ def main():
         choice = input("Choose: ").strip()
         if choice == "0":
             break
-        if choice in MENU:
-            MENU[choice]()
-        elif choice == "7":
-            do_find()
-        elif choice == "8":
-            do_ip_watch()
-        elif choice == "11":
-            do_risk()
-        elif choice == "12":
-            do_logs()
-        elif choice == "13":
-            results = {}
-            for fn in MENU.values():
-                feature, data = fn()
-                results[feature] = data
-                path = logger.save(feature, data)
-            risk = risk_score.from_results(results)
-            show_risk(risk)
-            path = logger.save("risk_score", risk)
-            cprint(f"\nSaved to {path}")
-        else:
-            cprint("Invalid choice.")
+        try:
+            if choice in MENU:
+                run_check(MENU[choice])
+            elif choice in actions:
+                actions[choice]()
+            else:
+                cprint("Invalid choice.")
+        except Exception as exc:
+            cprint(f"  Unable to complete option {choice}: {error_message(exc)}")
 
 
 if __name__ == "__main__":

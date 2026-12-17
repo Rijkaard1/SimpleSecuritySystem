@@ -37,6 +37,7 @@ ENABLED = sys.stdout.isatty() and "NO_COLOR" not in os.environ and _enable_windo
 LEVEL_COLORS = {
     "WARNING": RED, "UNSAFE": RED, "HIGH": RED,
     "CAUTION": YELLOW, "WEAK": YELLOW, "NEW": YELLOW, "MODERATE": YELLOW,
+    "INCOMPLETE": YELLOW, "UNKNOWN": YELLOW, "PENDING": YELLOW,
     "OK": GREEN, "SAFE": GREEN, "LOW": GREEN,
 }
 
@@ -50,8 +51,8 @@ def level_color(name):
     return LEVEL_COLORS.get(str(name).upper(), "")
 
 
-_TAG = re.compile(r"^(\s*)\[(WARNING|CAUTION|SAFE|HIGH|NEW|LOW|MODERATE)\](.*)$")
-_COUNT = re.compile(r"^(\s+)(WARNING|CAUTION)(.*?:\s*)(\d+)$")
+_TAG = re.compile(r"^(\s*)\[(" + "|".join(LEVEL_COLORS) + r")\](.*)$")
+_COUNT = re.compile(r"^(\s+)(WARNING|CAUTION|PENDING|UNKNOWN)(.*?:\s*)(\d+)$")
 _RATING = re.compile(r"^(\s+Safety rating\s*:\s*)(\w+)$")
 _MENU_NUM = re.compile(r"^(\d+\))(\s.*)$")
 

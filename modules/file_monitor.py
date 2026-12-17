@@ -1,20 +1,21 @@
-"""Feature 7: downloaded file monitor (last N days of the Downloads folder).
+"""Downloaded file monitor (last N days of the Downloads folder).
 
 For each file it collects: size, type, modified time, SHA-256, download source
 (Windows 'Zone.Identifier' stream) and Authenticode signature (for executables),
-then gives a SAFE / CAUTION / WARNING rating with reasons.
+then gives a rating with reasons. Unfinished downloads stay PENDING.
 This is a heuristic check, NOT an antivirus scan.
 """
 import hashlib
-import json
 import os
 import re
-import subprocess
-import tempfile
 import time
 import winreg
 from datetime import datetime
 from urllib.parse import urlparse
+
+from modules.checks import CheckError, powershell_json
+from modules.logger import source_origin
+from modules.settings import SETTINGS
 
 EXECUTABLE = {".exe", ".msi", ".dll", ".scr", ".com", ".pif", ".cpl", ".sys"}
 SCRIPTS = {".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".reg", ".lnk", ".jar", ".apk"}
@@ -28,12 +29,12 @@ MAX_HASH_BYTES = 300 * 1024 * 1024  # skip hashing files larger than 300 MB
 def downloads_folder():
     """Real Downloads path (handles OneDrive/redirected folders)."""
     try:
-        key = winreg.OpenKey(
+        with winreg.OpenKey(
             winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
-        )
-        value, _ = winreg.QueryValueEx(key, "{374DE290-123F-4565-9164-39C4925E467B}")
+        ) as key:
+            value, _ = winreg.QueryValueEx(key, "{374DE290-123F-4565-9164-39C4925E467B}")
         return os.path.expandvars(value)
-    except OSError:
+    except FileNotFoundError:
         return os.path.join(os.path.expanduser("~"), "Downloads")
 
 
@@ -66,28 +67,23 @@ def check_signatures(paths):
     """Authenticode status for many files in a single PowerShell call."""
     if not paths:
         return {}
-    fd, list_file = tempfile.mkstemp(suffix=".json")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(paths, f)
     script = (
-        "$p = Get-Content -LiteralPath '%s' -Raw -Encoding UTF8 | ConvertFrom-Json; "
-        "$r = @($p | ForEach-Object { $s = Get-AuthenticodeSignature -LiteralPath $_; "
-        "[pscustomobject]@{Path=$_; Status=$s.Status.ToString(); Signer=$s.SignerCertificate.Subject} }); "
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; ConvertTo-Json -InputObject $r -Compress" % list_file
+        "$r = @($p | ForEach-Object { $path = $_; try { $s = Get-AuthenticodeSignature -LiteralPath $path; "
+        "[pscustomobject]@{Path=$path; Status=$s.Status.ToString(); Signer=$s.SignerCertificate.Subject} "
+        "} catch { [pscustomobject]@{Path=$path; Status='Unknown'; Signer=$null} } }); "
+        "ConvertTo-Json -InputObject $r -Compress"
     )
-    try:
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True, encoding="utf-8", timeout=120
-        ).stdout
-        return {r["Path"]: r for r in json.loads(out)}
-    except Exception:
-        return {}
-    finally:
-        os.remove(list_file)
+    return {r["Path"]: r for r in powershell_json(script, paths=paths)}
+
+
+def unverified(sig):
+    return (sig or {}).get("Status") in (None, "Unknown", "UnknownError")
 
 
 def rate(name, ext, sig, zone, host):
     """Return (rating, [reasons])."""
+    if ext.lower() in IN_PROGRESS:
+        return "PENDING", ["Download incomplete. Check again after it finishes."]
     level, reasons = 0, []  # 0 SAFE, 1 CAUTION, 2 WARNING
 
     def bump(l, why):
@@ -98,8 +94,6 @@ def rate(name, ext, sig, zone, host):
     stem_ext = os.path.splitext(os.path.splitext(name)[0])[1].lower()
     if (ext in EXECUTABLE | SCRIPTS) and stem_ext in DOC_EXT:
         bump(2, f"Double extension disguise ('{stem_ext}{ext}') - looks like a document but runs as a program")
-    if ext in IN_PROGRESS:
-        reasons.append("Download still in progress / incomplete")
     if ext in EXECUTABLE:
         status = (sig or {}).get("Status", "Unknown")
         if status == "Valid":
@@ -107,7 +101,7 @@ def rate(name, ext, sig, zone, host):
             reasons.append("Signed by " + (signer.group(1).strip('"') if signer else "a trusted publisher"))
         elif status == "NotSigned":
             bump(2, "Executable is NOT digitally signed - publisher unknown")
-        elif status == "Unknown":
+        elif unverified(sig):
             bump(1, "Could not verify signature")
         else:
             bump(2, f"Signature problem ({status}) - file may be tampered with")
@@ -119,7 +113,7 @@ def rate(name, ext, sig, zone, host):
         bump(1, "Archive - check contents before opening anything inside")
 
     if host:
-        netloc = urlparse(host).netloc.split(":")[0]
+        netloc = urlparse(source_origin(host)).hostname or ""
         if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", netloc):
             bump(1 if level < 2 else 2, f"Downloaded from a raw IP address ({netloc}), not a named website")
     elif zone is None and ext in EXECUTABLE | SCRIPTS | ARCHIVES | MACRO_DOCS:
@@ -128,12 +122,12 @@ def rate(name, ext, sig, zone, host):
     return ["SAFE", "CAUTION", "WARNING"][level], reasons
 
 
-def scan(days=30):
+def scan(days=SETTINGS["download_days"]):
     folder = downloads_folder()
     cutoff = time.time() - days * 86400
     files = []
     if not os.path.isdir(folder):
-        return folder, files
+        raise CheckError("Downloads folder unavailable")
     for entry in os.scandir(folder):
         if entry.is_file() and entry.stat().st_mtime >= cutoff:
             files.append(entry)
@@ -144,30 +138,41 @@ def scan(days=30):
         ext = os.path.splitext(e.name)[1].lower()
         zone, host = read_source(e.path)
         rating, reasons = rate(e.name, ext, sigs.get(e.path), zone, host)
+        digest = "pending" if rating == "PENDING" else sha256(e.path, st.st_size)
+        incomplete = digest == "unreadable" or (ext in EXECUTABLE and unverified(sigs.get(e.path)))
+        if digest == "unreadable":
+            reasons.append("File could not be read")
+            if rating == "SAFE":
+                rating = "UNKNOWN"
         results.append(
             {
                 "File": e.name,
                 "Size (KB)": round(st.st_size / 1024, 1),
                 "Type": ext or "(none)",
                 "Modified": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
-                "Source": host or "unknown",
-                "SHA256": sha256(e.path, st.st_size),
+                "Source": source_origin(host or ""),
+                "SHA256": digest,
+                "Incomplete": incomplete,
                 "Rating": rating,
                 "Reasons": reasons,
             }
         )
-    order = {"WARNING": 0, "CAUTION": 1, "SAFE": 2}
+    order = {"WARNING": 0, "CAUTION": 1, "UNKNOWN": 2, "PENDING": 3, "SAFE": 4}
     results.sort(key=lambda r: (order[r["Rating"]], r["Modified"]), reverse=False)
     return folder, results
 
 
-def report(days=30):
+def report(days=SETTINGS["download_days"]):
     folder, results = scan(days)
     summary = {
         "Folder scanned": folder,
         "Files in last %d days" % days: len(results),
         "WARNING": sum(r["Rating"] == "WARNING" for r in results),
         "CAUTION": sum(r["Rating"] == "CAUTION" for r in results),
+        "UNKNOWN": sum(r["Rating"] == "UNKNOWN" for r in results),
+        "PENDING": sum(r["Rating"] == "PENDING" for r in results),
         "SAFE": sum(r["Rating"] == "SAFE" for r in results),
     }
+    if any(r["Incomplete"] for r in results):
+        summary["Incomplete"] = "Some files or signatures could not be checked"
     return summary, results

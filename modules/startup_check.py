@@ -1,21 +1,19 @@
-"""Feature 10: startup programs check.
+"""Startup programs check.
 
 Lists programs that start automatically when you log in, from:
   - Windows startup registry keys (current user + all users)
   - Startup folders
   - Scheduled tasks that run at logon (non-Windows ones)
-and rates each SAFE / CAUTION / WARNING using its digital signature, location
+and rates each SAFE / CAUTION / WARNING / UNKNOWN using its digital signature, location
 and command line. Heuristic check - not an antivirus scan.
 """
-import json
 import os
 import re
 import shutil
-import subprocess
-import tempfile
 import winreg
 
 from modules import file_monitor
+from modules.checks import error_message, powershell_json
 
 RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_ONCE = r"Software\Microsoft\Windows\CurrentVersion\RunOnce"
@@ -40,23 +38,8 @@ def _ps_list(paths, body):
     """Run `body` (PowerShell, uses $_ as each path) over paths; return parsed JSON list."""
     if not paths:
         return []
-    fd, list_file = tempfile.mkstemp(suffix=".json")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(paths, f)
-    script = (
-        "$p = Get-Content -LiteralPath '%s' -Raw -Encoding UTF8 | ConvertFrom-Json; "
-        "$r = @($p | ForEach-Object { %s }); "
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; ConvertTo-Json -InputObject $r -Compress" % (list_file, body)
-    )
-    try:
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True, encoding="utf-8", timeout=120
-        ).stdout
-        return json.loads(out) if out.strip() else []
-    except Exception:
-        return []
-    finally:
-        os.remove(list_file)
+    script = "$r = @($p | ForEach-Object { %s }); ConvertTo-Json -InputObject $r -Compress" % body
+    return powershell_json(script, paths=paths)
 
 
 def registry_entries():
@@ -64,16 +47,11 @@ def registry_entries():
     for hive, path, label in REG_KEYS:
         try:
             key = winreg.OpenKey(hive, path)
-        except OSError:
+        except FileNotFoundError:
             continue
         with key:
-            i = 0
-            while True:
-                try:
-                    name, value, _ = winreg.EnumValue(key, i)
-                except OSError:
-                    break
-                i += 1
+            for i in range(winreg.QueryInfoKey(key)[1]):
+                name, value, _ = winreg.EnumValue(key, i)
                 found.append({"Name": name, "Source": label, "Command": str(value)})
     return found
 
@@ -85,10 +63,13 @@ def folder_entries():
         (os.path.join(os.environ.get("PROGRAMDATA", ""), r"Microsoft\Windows\Start Menu\Programs\StartUp"), "Startup folder (all users)"),
     ]
     for folder, label in folders:
-        if os.path.isdir(folder):
-            for fn in os.listdir(folder):
-                if fn.lower() != "desktop.ini":
-                    found.append({"Name": os.path.splitext(fn)[0], "Source": label, "Command": os.path.join(folder, fn)})
+        try:
+            names = os.listdir(folder)
+        except FileNotFoundError:
+            continue
+        for fn in names:
+            if fn.lower() != "desktop.ini":
+                found.append({"Name": os.path.splitext(fn)[0], "Source": label, "Command": os.path.join(folder, fn)})
     return found
 
 
@@ -98,15 +79,9 @@ def task_entries():
         "-and ($_.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' }) }; "
         "$r = @($t | ForEach-Object { $a = $_.Actions | Select-Object -First 1; "
         "[pscustomobject]@{Name=$_.TaskName; Command=(('' + $a.Execute + ' ' + $a.Arguments).Trim())} }); "
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; ConvertTo-Json -InputObject $r -Compress"
+        "ConvertTo-Json -InputObject $r -Compress"
     )
-    try:
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True, encoding="utf-8", timeout=120
-        ).stdout
-        data = json.loads(out) if out.strip() else []
-    except Exception:
-        return []
+    data = powershell_json(script)
     return [{"Name": d["Name"], "Source": "Scheduled task (at logon)", "Command": d["Command"]} for d in data if d.get("Command")]
 
 
@@ -116,7 +91,7 @@ def split_command(cmd):
     m = re.match(r'"([^"]+)"\s*(.*)', cmd)
     if m:
         return m.group(1), m.group(2)
-    m = re.match(r"(.+?\.(?:exe|bat|cmd|com|scr|lnk|vbs|vbe|js|jse|wsf|hta|ps1|msi|dll))\b\s*(.*)", cmd, re.I)
+    m = re.match(r"(.+?\.(?:exe|bat|cmd|com|scr|lnk|vbs|vbe|js|jse|wsf|hta|ps1|msi|dll))(?=\s|$)\s*(.*)", cmd, re.I)
     if m:
         return m.group(1).strip('"'), m.group(2)
     parts = cmd.split(" ", 1)
@@ -133,6 +108,8 @@ def rate(target, args, exists, sig):
 
     ext = os.path.splitext(target)[1].lower()
     low = target.lower()
+    if ext == ".lnk":
+        return "UNKNOWN", ["Could not resolve the shortcut target"]
     if not exists:
         bump(1, "Target file not found (leftover or broken entry)")
     if any(b in low for b in BAD_LOCATIONS):
@@ -148,7 +125,7 @@ def rate(target, args, exists, sig):
             reasons.append("Signed by " + (m.group(1).strip('"') if m else "a trusted publisher"))
         elif status == "NotSigned":
             bump(2, "Program is NOT digitally signed - publisher unknown")
-        elif status == "Unknown":
+        elif file_monitor.unverified(sig):
             bump(1, "Could not verify signature")
         else:
             bump(2, f"Signature problem ({status}) - file may be tampered with")
@@ -157,53 +134,72 @@ def rate(target, args, exists, sig):
     return ["SAFE", "CAUTION", "WARNING"][level], reasons
 
 
-def scan():
-    entries = registry_entries() + folder_entries() + task_entries()
-    # resolve shortcuts in Startup folders
-    lnks = [e["Command"] for e in entries if e["Command"].lower().endswith(".lnk")]
-    resolved = {
-        r["Path"]: r
-        for r in _ps_list(
-            lnks,
-            "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($_); "
-            "[pscustomobject]@{Path=$_; Target=$s.TargetPath; Args=$s.Arguments}",
-        )
-    }
+def scan(issues=None):
+    entries = []
+    for name, collect in (("Registry", registry_entries), ("Startup folders", folder_entries), ("Logon tasks", task_entries)):
+        try:
+            entries.extend(collect())
+        except Exception as exc:
+            if issues is None:
+                raise
+            issues.append(f"{name}: {error_message(exc)}")
+    # A Startup folder entry is already a path, even if its filename contains spaces or ".exe".
+    commands = [
+        (e["Command"], "") if e["Source"].startswith("Startup folder") else split_command(e["Command"])
+        for e in entries
+    ]
+    lnks = [path for path, _ in commands if path.lower().endswith(".lnk")]
+    try:
+        resolved = {r["Path"]: r for r in _ps_list(
+            lnks, "try { $s = (New-Object -ComObject WScript.Shell).CreateShortcut($_); "
+            "[pscustomobject]@{Path=$_; Target=$s.TargetPath; Args=$s.Arguments} } catch { }",
+        )}
+    except Exception as exc:
+        if issues is not None:
+            issues.append(f"Shortcuts: {error_message(exc)}")
+        resolved = {}
     prepared = []
-    for e in entries:
-        if e["Command"] in resolved:
-            r = resolved[e["Command"]]
-            target, args = r["Target"] or e["Command"], r["Args"] or ""
-        else:
-            target, args = split_command(e["Command"])
+    for e, (target, args) in zip(entries, commands):
+        shortcut = target.lower().endswith(".lnk")
+        link = resolved.get(target)
+        if link and (link.get("Target") or "").strip():
+            target = link["Target"]
+            args = ((link.get("Args") or "") + " " + args).strip()
         full = target if os.path.isabs(target) else (shutil.which(target) or target)
-        prepared.append((e, full, args, os.path.exists(full)))
-    sig_paths = sorted({p for _, p, _, ok in prepared if ok and os.path.splitext(p)[1].lower() in BINARIES})
+        prepared.append((e, full, args, os.path.exists(full), shortcut))
+    sig_paths = sorted({p for _, p, _, ok, _ in prepared if ok and os.path.splitext(p)[1].lower() in BINARIES})
     sigs = file_monitor.check_signatures(sig_paths)
+    if issues is not None and any(file_monitor.unverified(sigs.get(path)) for path in sig_paths):
+        issues.append("Some startup signatures could not be verified")
     results = []
-    for e, full, args, ok in prepared:
+    for e, full, args, ok, shortcut in prepared:
         rating, reasons = rate(full, args, ok, sigs.get(full))
+        if shortcut and not ok and rating != "WARNING":
+            rating = "UNKNOWN"
         results.append(
             {
                 "Name": e["Name"],
                 "Source": e["Source"],
-                "Command": e["Command"],
                 "Target": full,
                 "Rating": rating,
                 "Reasons": reasons,
             }
         )
-    order = {"WARNING": 0, "CAUTION": 1, "SAFE": 2}
+    order = {"WARNING": 0, "CAUTION": 1, "UNKNOWN": 2, "SAFE": 3}
     results.sort(key=lambda r: (order[r["Rating"]], r["Name"].lower()))
     return results
 
 
 def report():
-    results = scan()
+    issues = []
+    results = scan(issues)
     summary = {
         "Startup entries found": len(results),
         "WARNING": sum(r["Rating"] == "WARNING" for r in results),
         "CAUTION": sum(r["Rating"] == "CAUTION" for r in results),
+        "UNKNOWN": sum(r["Rating"] == "UNKNOWN" for r in results),
         "SAFE": sum(r["Rating"] == "SAFE" for r in results),
     }
+    if issues:
+        summary["Incomplete"] = ". ".join(issues)
     return summary, results

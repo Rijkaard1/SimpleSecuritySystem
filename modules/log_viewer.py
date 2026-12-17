@@ -1,4 +1,4 @@
-"""Feature 13: log viewer - browse the scan logs saved in the logs folder.
+"""Log viewer - browse the scan logs saved in the logs folder.
 
 Logs are one JSON object per line: {"time", "feature", "data"} (see logger.py).
 """
@@ -16,7 +16,7 @@ NAMES = {
     "file_monitor": "Downloaded files",
     "startup_check": "Startup programs",
     "open_ports": "Open ports",
-    "ip_watch": "Unknown IP alerts",
+    "ip_watch": "IP alerts",
     "risk_score": "Risk score",
 }
 
@@ -54,6 +54,10 @@ def summarize(entry):
     """One short line describing an entry."""
     f, d = entry.get("feature", "?"), entry.get("data")
     try:
+        if isinstance(d, dict):
+            problem = d.get("Error") or d.get("summary", {}).get("Incomplete")
+            if problem:
+                return f"[INCOMPLETE] {problem}"
         if f == "network":
             return f"{d.get('Wi-Fi name (SSID)')}, local IP {d.get('Local IP')}"
         if f == "ip_details":
@@ -62,16 +66,18 @@ def summarize(entry):
             s = d["summary"]
             return f"{s['Internet connections']} internet connections, {s['Unique remote IPs']} unique IPs"
         if f == "wifi_safety":
-            return f"{d.get('Safety rating')} on {d.get('Wi-Fi name (SSID)')}"
+            return d.get("Status") or f"{d.get('Safety rating')} on {d.get('Wi-Fi name (SSID)')}"
         if f == "recent_apps":
             return f"{list(d['summary'].values())[0]} apps in the last 24 hours"
         if f == "file_monitor":
             s = d["summary"]
             n = next(v for k, v in s.items() if k.startswith("Files in last"))
-            return f"{n} files: {s['WARNING']} warning, {s['CAUTION']} caution, {s['SAFE']} safe"
+            return (f"{n} files: {s['WARNING']} warning, {s['CAUTION']} caution, {s['SAFE']} safe, "
+                    f"{s.get('PENDING', 0)} pending, {s.get('UNKNOWN', 0)} unknown")
         if f == "startup_check":
             s = d["summary"]
-            return f"{s['Startup entries found']} entries: {s['WARNING']} warning, {s['CAUTION']} caution"
+            return (f"{s['Startup entries found']} entries: {s['WARNING']} warning, {s['CAUTION']} caution, "
+                    f"{s.get('UNKNOWN', 0)} unknown")
         if f == "open_ports":
             s = d["summary"]
             return f"{s['Listening TCP ports']} ports: {s['WARNING (programs)']} warning, {s['CAUTION (programs)']} caution"
@@ -79,6 +85,8 @@ def summarize(entry):
             high = sum(1 for a in d if a.get("Level") == "HIGH")
             return f"{len(d)} alert(s), {high} high: " + ", ".join(a["IP"] for a in d[:3])
         if f == "risk_score":
+            if d.get("band") == "INCOMPLETE":
+                return "[INCOMPLETE] " + ", ".join(d.get("issues", {}))
             return f"{d['score']} / 100 [{d['band']}]"
     except (KeyError, TypeError, AttributeError, StopIteration, IndexError):
         pass
